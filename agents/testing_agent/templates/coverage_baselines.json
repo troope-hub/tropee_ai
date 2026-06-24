@@ -1,0 +1,26 @@
+{
+  "coverage_baselines": {
+    "crud_service": {
+      "name": "CRUD Service",
+      "unit_tests": 12,
+      "integration_tests": 6,
+      "coverage_target": 85,
+      "description": "Standard Create/Read/Update/Delete service"
+    },
+    "auth_service": {
+      "name": "Authentication Feature (e.g., 2FA)",
+      "unit_tests": 20,
+      "integration_tests": 10,
+      "coverage_target": 92,
+      "description": "Auth feature with enable/verify/disable flows"
+    },
+    "api_integration": {
+      "name": "External API Integration",
+      "unit_tests": 15,
+      "integration_tests": 8,
+      "coverage_target": 88,
+      "description": "Integration with external services (SMS, email, webhooks)"
+    }
+  },
+  "usage": "Identify feature type → match baseline → use baseline checklist instead of full analysis"
+}

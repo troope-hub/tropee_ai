@@ -1,0 +1,111 @@
+name: Issue To Requirement Agent
+
+on:
+  issues:
+    types:
+      - opened
+      - edited
+      - reopened
+  workflow_dispatch:
+    inputs:
+      issue_number:
+        description: Issue number to process
+        required: true
+        type: number
+
+permissions:
+  contents: read
+  issues: write
+
+concurrency:
+  group: requirement-agent-${{ github.event.issue.number || inputs.issue_number }}
+  cancel-in-progress: false
+
+jobs:
+  requirement-agent:
+    name: Requirement Agent
+    runs-on: ubuntu-latest
+    outputs:
+      issue-number: ${{ steps.context.outputs.issue_number }}
+      next-agent: design
+    steps:
+      - name: Resolve issue context
+        id: context
+        uses: actions/github-script@v7
+        with:
+          script: |
+            const issue_number = context.payload.issue?.number || Number(core.getInput('issue_number'));
+            if (!issue_number) {
+              core.setFailed('No issue number was provided.');
+              return;
+            }
+            const {owner, repo} = context.repo;
+            const {data: issue} = await github.rest.issues.get({owner, repo, issue_number});
+            core.setOutput('issue_number', String(issue_number));
+            core.setOutput('issue_title', issue.title);
+            core.setOutput('issue_author', issue.user.login);
+
+      - name: Mark requirement analysis in progress
+        uses: actions/github-script@v7
+        with:
+          script: |
+            const issue_number = Number('${{ steps.context.outputs.issue_number }}');
+            const {owner, repo} = context.repo;
+            const labels = ['agent:requirement', 'status:in-progress'];
+            for (const name of labels) {
+              try {
+                await github.rest.issues.createLabel({
+                  owner,
+                  repo,
+                  name,
+                  color: name.startsWith('agent:') ? '5319e7' : 'fbca04',
+                  description: 'Tropee AI orchestration label'
+                });
+              } catch (error) {
+                if (error.status !== 422) throw error;
+              }
+            }
+            await github.rest.issues.addLabels({owner, repo, issue_number, labels});
+
+      - name: Post Requirement Agent packet scaffold
+        uses: actions/github-script@v7
+        with:
+          script: |
+            const issue_number = Number('${{ steps.context.outputs.issue_number }}');
+            const {owner, repo} = context.repo;
+            const branch = '${{ github.ref_name }}';
+            const body = [
+              '## Agent Packet: Requirement Specification',
+              '',
+              'Requirement Agent has been triggered for this issue.',
+              '',
+              '### Prompt',
+              `- [.github/prompts/requirement.md](../blob/${branch}/.github/prompts/requirement.md)`,
+              '',
+              '### Skills',
+              `- [.github/skills/requirement-skills.md](../blob/${branch}/.github/skills/requirement-skills.md)`,
+              '',
+              '### Required Output',
+              '- Problem statement',
+              '- Goals and non-goals',
+              '- User and operational stories',
+              '- Acceptance criteria',
+              '- Impacted surfaces',
+              '- Data, integration, security, privacy, accessibility, and observability notes',
+              '- Assumptions, open questions, and risks',
+              '- Readiness decision',
+              '',
+              '### Handoff',
+              'When the requirement is complete, add label `requirement:complete` to trigger the Design Agent.'
+            ].join('\n');
+            await github.rest.issues.createComment({owner, repo, issue_number, body});
+
+      - name: Write workflow summary
+        run: |
+          {
+            echo "## Requirement Agent"
+            echo ""
+            echo "- Issue: #${{ steps.context.outputs.issue_number }}"
+            echo "- Next trigger: add label \`requirement:complete\`"
+            echo "- Next agent: Design Agent"
+          } >> "$GITHUB_STEP_SUMMARY"

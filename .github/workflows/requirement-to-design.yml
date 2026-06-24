@@ -1,0 +1,111 @@
+name: Requirement To Design Agent
+
+on:
+  issues:
+    types:
+      - labeled
+  workflow_dispatch:
+    inputs:
+      issue_number:
+        description: Issue number to process
+        required: true
+        type: number
+
+permissions:
+  contents: read
+  issues: write
+
+concurrency:
+  group: design-agent-${{ github.event.issue.number || inputs.issue_number }}
+  cancel-in-progress: false
+
+jobs:
+  design-agent:
+    name: Design Agent
+    runs-on: ubuntu-latest
+    if: github.event_name == 'workflow_dispatch' || github.event.label.name == 'requirement:complete'
+    outputs:
+      issue-number: ${{ steps.context.outputs.issue_number }}
+      next-agent: coding
+    steps:
+      - name: Resolve issue context
+        id: context
+        uses: actions/github-script@v7
+        with:
+          script: |
+            const issue_number = context.payload.issue?.number || Number(core.getInput('issue_number'));
+            if (!issue_number) {
+              core.setFailed('No issue number was provided.');
+              return;
+            }
+            core.setOutput('issue_number', String(issue_number));
+
+      - name: Ensure orchestration labels
+        uses: actions/github-script@v7
+        with:
+          script: |
+            const issue_number = Number('${{ steps.context.outputs.issue_number }}');
+            const {owner, repo} = context.repo;
+            const labels = ['agent:design', 'status:in-progress'];
+            for (const name of labels) {
+              try {
+                await github.rest.issues.createLabel({
+                  owner,
+                  repo,
+                  name,
+                  color: name.startsWith('agent:') ? '5319e7' : 'fbca04',
+                  description: 'Tropee AI orchestration label'
+                });
+              } catch (error) {
+                if (error.status !== 422) throw error;
+              }
+            }
+            await github.rest.issues.addLabels({owner, repo, issue_number, labels});
+
+      - name: Post Design Agent packet scaffold
+        uses: actions/github-script@v7
+        with:
+          script: |
+            const issue_number = Number('${{ steps.context.outputs.issue_number }}');
+            const {owner, repo} = context.repo;
+            const branch = '${{ github.ref_name }}';
+            const body = [
+              '## Agent Handoff: Requirement To Design',
+              '',
+              'Design Agent has been triggered because `requirement:complete` is present.',
+              '',
+              '### Handoff Contract',
+              '- Source: Requirement Agent',
+              '- Target: Design Agent',
+              `- Handoff file: [.github/handoffs/requirement-to-design.md](../blob/${branch}/.github/handoffs/requirement-to-design.md)`,
+              '',
+              '## Agent Packet: Architecture And Low-Level Design',
+              '',
+              '### Prompt',
+              `- [.github/prompts/design.md](../blob/${branch}/.github/prompts/design.md)`,
+              '',
+              '### Skills',
+              `- [.github/skills/design-skills.md](../blob/${branch}/.github/skills/design-skills.md)`,
+              '',
+              '### Required Output',
+              '- Architecture overview',
+              '- UI, API, service, database, security, and observability design',
+              '- Test strategy',
+              '- Rollout and rollback',
+              '- Implementation plan',
+              '- Coding readiness decision',
+              '',
+              'When the design is complete, add label `design:complete` and open or update the implementation pull request.'
+            ].join('\n');
+            await github.rest.issues.createComment({owner, repo, issue_number, body});
+
+      - name: Write workflow summary
+        run: |
+          {
+            echo "## Design Agent"
+            echo ""
+            echo "- Issue: #${{ steps.context.outputs.issue_number }}"
+            echo "- Trigger: requirement completion"
+            echo "- Next agent: Coding Agent"
+            echo "- Next signal: \`design:complete\`"
+          } >> "$GITHUB_STEP_SUMMARY"

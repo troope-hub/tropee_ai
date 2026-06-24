@@ -1,0 +1,269 @@
+name: Pull Request Agent Review
+
+on:
+  pull_request:
+    types:
+      - opened
+      - synchronize
+      - reopened
+      - ready_for_review
+
+permissions:
+  contents: read
+  pull-requests: write
+  issues: write
+  security-events: write
+
+concurrency:
+  group: pr-agent-review-${{ github.event.pull_request.number }}
+  cancel-in-progress: true
+
+jobs:
+  testing-agent:
+    name: Testing Agent
+    runs-on: ubuntu-latest
+    if: github.event.pull_request.draft == false
+    outputs:
+      decision: ${{ steps.agent.outputs.decision }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Detect Node project
+        id: node
+        shell: bash
+        run: |
+          if [ -f package.json ]; then
+            echo "present=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "present=false" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Setup Node
+        if: steps.node.outputs.present == 'true'
+        uses: actions/setup-node@v4
+        with:
+          node-version: '20'
+
+      - name: Install dependencies
+        if: steps.node.outputs.present == 'true' && hashFiles('package-lock.json') != ''
+        run: npm ci
+
+      - name: Run available validation scripts
+        id: validation
+        if: steps.node.outputs.present == 'true' && hashFiles('package-lock.json') != ''
+        continue-on-error: true
+        shell: bash
+        run: |
+          npm run lint --if-present
+          npm run typecheck --if-present
+          npm test --if-present -- --watch=false
+
+      - name: Publish Testing Agent packet
+        id: agent
+        uses: actions/github-script@v7
+        with:
+          script: |
+            const pr = context.payload.pull_request;
+            const {owner, repo} = context.repo;
+            const branch = pr.base.ref;
+            const validationOutcome = '${{ steps.validation.outcome }}' || 'skipped';
+            const ready = validationOutcome === 'failure' ? 'No' : 'Yes';
+            const labels = ready === 'Yes'
+              ? ['agent:testing', 'testing:complete']
+              : ['agent:testing', 'status:blocked'];
+            for (const name of labels) {
+              try {
+                await github.rest.issues.createLabel({
+                  owner,
+                  repo,
+                  name,
+                  color: name.startsWith('agent:') ? '5319e7' : name.startsWith('status:') ? 'd73a4a' : '0e8a16',
+                  description: 'Tropee AI orchestration label'
+                });
+              } catch (error) {
+                if (error.status !== 422) throw error;
+              }
+            }
+            const body = [
+              '## Agent Packet: Testing Validation',
+              '',
+              `Pull request #${pr.number} triggered Testing Agent.`,
+              '',
+              '### Prompt',
+              `- [.github/prompts/testing.md](../blob/${branch}/.github/prompts/testing.md)`,
+              '',
+              '### Skills',
+              `- [.github/skills/testing-skills.md](../blob/${branch}/.github/skills/testing-skills.md)`,
+              '',
+              '### Automated Tests Run',
+              `- Node project detected: ${{ steps.node.outputs.present }}`,
+              '- Dependency install used `npm ci` when `package-lock.json` exists.',
+              '- Validation attempted: `npm run lint --if-present`, `npm run typecheck --if-present`, `npm test --if-present -- --watch=false`.',
+              `- Validation outcome: ${validationOutcome}`,
+              '',
+              '### Required Follow-Up',
+              '- Map acceptance criteria to test evidence.',
+              '- Add missing unit, integration, component, API, database, or end-to-end tests.',
+              '- Document blocked validation clearly if an environment dependency is unavailable.',
+              '',
+              '### Test Decision',
+              `Ready for review: ${ready}`,
+              ready === 'Yes'
+                ? 'Reason: Workflow-level validation completed or no executable Node validation was detected.'
+                : 'Reason: One or more validation commands failed.'
+            ].join('\n');
+            await github.rest.issues.createComment({owner, repo, issue_number: pr.number, body});
+            await github.rest.issues.addLabels({owner, repo, issue_number: pr.number, labels});
+            core.setOutput('decision', ready === 'Yes' ? 'ready-for-review' : 'blocked');
+            if (ready !== 'Yes') {
+              core.setFailed('Testing Agent found failing validation.');
+            }
+
+  security-agent:
+    name: Security Agent
+    runs-on: ubuntu-latest
+    if: github.event.pull_request.draft == false
+    outputs:
+      decision: ${{ steps.agent.outputs.decision }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Initialize CodeQL
+        uses: github/codeql-action/init@v3
+        with:
+          languages: javascript-typescript
+
+      - name: Autobuild
+        uses: github/codeql-action/autobuild@v3
+
+      - name: Analyze
+        uses: github/codeql-action/analyze@v3
+
+      - name: Publish Security Agent packet
+        id: agent
+        if: always()
+        uses: actions/github-script@v7
+        with:
+          script: |
+            const pr = context.payload.pull_request;
+            const {owner, repo} = context.repo;
+            const branch = pr.base.ref;
+            const conclusion = '${{ job.status }}';
+            const ready = conclusion === 'success' ? 'Yes' : 'No';
+            const labels = ready === 'Yes'
+              ? ['agent:security']
+              : ['agent:security', 'status:blocked'];
+            for (const name of labels) {
+              try {
+                await github.rest.issues.createLabel({
+                  owner,
+                  repo,
+                  name,
+                  color: name.startsWith('agent:') ? '5319e7' : 'd73a4a',
+                  description: 'Tropee AI orchestration label'
+                });
+              } catch (error) {
+                if (error.status !== 422) throw error;
+              }
+            }
+            const body = [
+              '## Agent Packet: Security Assessment',
+              '',
+              `Pull request #${pr.number} triggered Security Agent.`,
+              '',
+              '### Prompt',
+              `- [.github/prompts/security.md](../blob/${branch}/.github/prompts/security.md)`,
+              '',
+              '### Skills',
+              `- [.github/skills/security-skills.md](../blob/${branch}/.github/skills/security-skills.md)`,
+              '',
+              '### Automated Security Checks',
+              `- CodeQL job status: ${conclusion}`,
+              '',
+              '### Required Review Areas',
+              '- Authentication and authorization changes',
+              '- Input validation and output encoding',
+              '- SQL Server query safety',
+              '- Secret and configuration handling',
+              '- Dependency and workflow permission changes',
+              '',
+              '### Security Decision',
+              `Ready for merge: ${ready}`,
+              `Reason: CodeQL workflow status is ${conclusion}; unresolved high or critical findings require remediation or risk acceptance.`
+            ].join('\n');
+            await github.rest.issues.createComment({owner, repo, issue_number: pr.number, body});
+            await github.rest.issues.addLabels({owner, repo, issue_number: pr.number, labels});
+            core.setOutput('decision', ready === 'Yes' ? 'ready-for-merge' : 'blocked');
+
+  review-agent:
+    name: Review Agent
+    runs-on: ubuntu-latest
+    if: always() && github.event.pull_request.draft == false
+    needs:
+      - testing-agent
+      - security-agent
+    outputs:
+      decision: ${{ steps.agent.outputs.decision }}
+    steps:
+      - name: Publish Review Agent packet
+        id: agent
+        uses: actions/github-script@v7
+        with:
+          script: |
+            const pr = context.payload.pull_request;
+            const {owner, repo} = context.repo;
+            const branch = pr.base.ref;
+            const testing = '${{ needs['testing-agent'].outputs.decision }}' || 'blocked';
+            const security = '${{ needs['security-agent'].outputs.decision }}' || 'blocked';
+            const ready = testing === 'ready-for-review' && security === 'ready-for-merge' ? 'Yes' : 'No';
+            const labels = ready === 'Yes'
+              ? ['agent:review', 'review:complete']
+              : ['agent:review', 'status:blocked'];
+            for (const name of labels) {
+              try {
+                await github.rest.issues.createLabel({
+                  owner,
+                  repo,
+                  name,
+                  color: name.startsWith('agent:') ? '5319e7' : name.startsWith('status:') ? 'd73a4a' : '0e8a16',
+                  description: 'Tropee AI orchestration label'
+                });
+              } catch (error) {
+                if (error.status !== 422) throw error;
+              }
+            }
+            const body = [
+              '## Agent Packet: Review Findings',
+              '',
+              `Pull request #${pr.number} triggered Review Agent after Testing and Security agents.`,
+              '',
+              '### Prompt',
+              `- [.github/prompts/review.md](../blob/${branch}/.github/prompts/review.md)`,
+              '',
+              '### Skills',
+              `- [.github/skills/review-skills.md](../blob/${branch}/.github/skills/review-skills.md)`,
+              '',
+              '### Agent Inputs',
+              `- Testing decision: ${testing}`,
+              `- Security decision: ${security}`,
+              '',
+              '### Review Focus',
+              '- Correctness against requirements and design',
+              '- Regression and data integrity risk',
+              '- Maintainability and repository fit',
+              '- Quality of tests and validation evidence',
+              '',
+              '### Review Decision',
+              `Ready for merge: ${ready}`,
+              ready === 'Yes'
+                ? 'Reason: Testing and security orchestration completed; human review should confirm code-level findings.'
+                : 'Reason: One or more upstream agent decisions blocked merge readiness.'
+            ].join('\n');
+            await github.rest.issues.createComment({owner, repo, issue_number: pr.number, body});
+            await github.rest.issues.addLabels({owner, repo, issue_number: pr.number, labels});
+            core.setOutput('decision', ready === 'Yes' ? 'ready-for-merge' : 'blocked');
+            if (ready !== 'Yes') {
+              core.setFailed('Review Agent blocked merge readiness.');
+            }
