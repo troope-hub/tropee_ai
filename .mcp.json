@@ -1,0 +1,84 @@
+{
+  "mcpServers": {
+    "github": {
+      "command": "docker",
+      "args": [
+        "run", "-i", "--rm",
+        "-e", "GITHUB_PERSONAL_ACCESS_TOKEN",
+        "ghcr.io/github/github-mcp-server"
+      ],
+      "env": {
+        "GITHUB_PERSONAL_ACCESS_TOKEN": "${GITHUB_TOKEN}"
+      },
+      "_description": "Official GitHub MCP Server. Provides tools for issues, PRs, code search, repos, workflows. Used by: all agents.",
+      "_docs": "https://github.com/github/github-mcp-server"
+    },
+
+    "atlassian": {
+      "command": "npx",
+      "args": ["-y", "@atlassian/mcp-atlassian"],
+      "env": {
+        "CONFLUENCE_URL": "${CONFLUENCE_URL}",
+        "CONFLUENCE_USERNAME": "${CONFLUENCE_USERNAME}",
+        "CONFLUENCE_API_TOKEN": "${CONFLUENCE_API_TOKEN}",
+        "JIRA_URL": "${JIRA_URL}",
+        "JIRA_USERNAME": "${JIRA_USERNAME}",
+        "JIRA_API_TOKEN": "${JIRA_API_TOKEN}"
+      },
+      "_description": "Atlassian MCP (Jira + Confluence). Jira: create/sync tickets, epics, sprints. Confluence: publish ADRs, business cases, reports. Used by: BO, PO, Manager, Requirement, Design agents.",
+      "_docs": "https://www.atlassian.com/platform/mcp"
+    },
+
+    "figma": {
+      "command": "npx",
+      "args": ["-y", "figma-developer-mcp", "--stdio"],
+      "env": {
+        "FIGMA_API_KEY": "${FIGMA_API_KEY}"
+      },
+      "_description": "Official Figma MCP Server. Read design files, components, variants, styles, and prototypes. Used by: BO Agent (design approval), Design Agent (wireframe → architecture), PO Agent (story illustrations).",
+      "_docs": "https://help.figma.com/hc/en-us/articles/developer-mcp"
+    },
+
+    "slack": {
+      "command": "npx",
+      "args": ["-y", "@modelcontextprotocol/server-slack"],
+      "env": {
+        "SLACK_BOT_TOKEN": "${SLACK_BOT_TOKEN}",
+        "SLACK_TEAM_ID": "${SLACK_TEAM_ID}"
+      },
+      "_description": "Slack MCP. Post messages, read channels, send blocker alerts and status reports to Slack channels. Used by: Manager Agent (RAG alerts, blocker notifications).",
+      "_docs": "https://github.com/modelcontextprotocol/servers/tree/main/src/slack"
+    },
+
+    "postgres": {
+      "command": "npx",
+      "args": ["-y", "@modelcontextprotocol/server-postgres", "${DATABASE_URL}"],
+      "env": {
+        "DATABASE_URL": "${DATABASE_URL}"
+      },
+      "_description": "PostgreSQL MCP. Read-only schema introspection, table listing, column inspection, query analysis. Used by: Database Agent (live schema validation, migration impact analysis).",
+      "_docs": "https://github.com/modelcontextprotocol/servers/tree/main/src/postgres"
+    },
+
+    "brave-search": {
+      "command": "npx",
+      "args": ["-y", "@modelcontextprotocol/server-brave-search"],
+      "env": {
+        "BRAVE_API_KEY": "${BRAVE_API_KEY}"
+      },
+      "_description": "Brave Search MCP. Web search for CVE lookups, dependency vulnerability research, security advisories. Used by: Security Agent (CVE research, OWASP reference lookups).",
+      "_docs": "https://github.com/modelcontextprotocol/servers/tree/main/src/brave-search"
+    },
+
+    "sentry": {
+      "command": "npx",
+      "args": ["-y", "@sentry/mcp-server"],
+      "env": {
+        "SENTRY_AUTH_TOKEN": "${SENTRY_AUTH_TOKEN}",
+        "SENTRY_ORG_SLUG": "${SENTRY_ORG_SLUG}"
+      },
+      "_description": "Official Sentry MCP Server. Read error events, issues, releases, performance data. Used by: Monitoring Agent (post-deploy error monitoring, issue triage).",
+      "_docs": "https://github.com/getsentry/sentry-mcp"
+    }
+  }
+}

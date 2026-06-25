@@ -1,0 +1,281 @@
+name: Manager Weekly Status Report
+
+on:
+  schedule:
+    - cron: '0 9 * * 1'   # Every Monday at 09:00 UTC
+  workflow_dispatch:
+    inputs:
+      post_as_issue:
+        description: Post report as a GitHub Issue (always true on schedule)
+        required: false
+        default: 'true'
+        type: choice
+        options:
+          - 'true'
+          - 'false'
+
+permissions:
+  contents: read
+  issues: write
+  pull-requests: read
+
+concurrency:
+  group: manager-status-report
+  cancel-in-progress: false
+
+jobs:
+  manager-status-report:
+    name: Manager Status Report
+    runs-on: ubuntu-latest
+
+    steps:
+      # ── Step 1: Collect all pipeline data from GitHub API ────────────────
+      - name: Collect pipeline data
+        id: data
+        uses: actions/github-script@v7
+        with:
+          script: |
+            const { owner, repo } = context.repo;
+            const now = new Date();
+            const weekAgo = new Date(now - 7 * 24 * 60 * 60 * 1000);
+
+            // Fetch all open issues and PRs in one paginated call
+            const allOpen = await github.paginate(github.rest.issues.listForRepo, {
+              owner, repo, state: 'open', per_page: 100
+            });
+
+            // Fetch recently closed PRs for velocity
+            const recentClosed = await github.paginate(github.rest.pulls.list, {
+              owner, repo, state: 'closed', sort: 'updated', direction: 'desc', per_page: 100
+            });
+
+            const hasLabel = (item, name) => item.labels.some(l => l.name === name);
+
+            const openIssues = allOpen.filter(i => !i.pull_request);
+            const openPRs    = allOpen.filter(i =>  i.pull_request);
+
+            // Pipeline phase counts — items awaiting the next handoff
+            const phases = {
+              'status:in-progress':   allOpen.filter(i => hasLabel(i, 'status:in-progress')).length,
+              'requirement:complete': allOpen.filter(i => hasLabel(i, 'requirement:complete')).length,
+              'design:complete':      allOpen.filter(i => hasLabel(i, 'design:complete')).length,
+              'testing:complete':     allOpen.filter(i => hasLabel(i, 'testing:complete')).length,
+              'review:complete':      allOpen.filter(i => hasLabel(i, 'review:complete')).length,
+              'devops:complete':      allOpen.filter(i => hasLabel(i, 'devops:complete')).length,
+            };
+
+            // Blocked items with the agent that raised the block
+            const blocked = allOpen
+              .filter(i => hasLabel(i, 'status:blocked'))
+              .map(i => ({
+                number:    i.number,
+                title:     i.title,
+                url:       i.html_url,
+                isPR:      !!i.pull_request,
+                blockedBy: (i.labels.find(l =>
+                  l.name.startsWith('agent:') && l.name !== 'agent:manager'
+                ) || {}).name || 'unknown'
+              }));
+
+            const securityBlocked = blocked.filter(i => i.blockedBy === 'agent:security');
+            const devopsBlocked   = blocked.filter(i => i.blockedBy === 'agent:devops');
+
+            // Velocity: PRs merged in last 7 days
+            const mergedThisWeek = recentClosed
+              .filter(pr => pr.merged_at && new Date(pr.merged_at) >= weekAgo)
+              .slice(0, 10)
+              .map(pr => ({
+                number:   pr.number,
+                title:    pr.title,
+                url:      pr.html_url,
+                mergedAt: pr.merged_at
+              }));
+
+            // RAG: Red if security/devops blocked; Amber if any blocker; Green otherwise
+            const rag = (securityBlocked.length > 0 || devopsBlocked.length > 0)
+              ? 'RED'
+              : blocked.length > 0
+                ? 'AMBER'
+                : 'GREEN';
+
+            core.setOutput('rag', rag);
+            core.setOutput('blocked_count', String(blocked.length));
+            core.setOutput('merged_count',  String(mergedThisWeek.length));
+
+            return {
+              now:           now.toISOString(),
+              reportDate:    now.toISOString().split('T')[0],
+              weekAgoDate:   weekAgo.toISOString().split('T')[0],
+              rag,
+              ragEmoji:      rag === 'RED' ? '🔴' : rag === 'AMBER' ? '🟡' : '🟢',
+              openIssueCount: openIssues.length,
+              openPRCount:    openPRs.length,
+              phases,
+              blocked,
+              securityBlocked,
+              mergedThisWeek
+            };
+
+      # ── Step 2: Build report markdown and publish ────────────────────────
+      - name: Build and publish report
+        uses: actions/github-script@v7
+        env:
+          REPORT_DATA: ${{ steps.data.outputs.result }}
+        with:
+          script: |
+            const { owner, repo } = context.repo;
+            const d = JSON.parse(process.env.REPORT_DATA);
+
+            // ── Blockers table ──────────────────────────────────────────────
+            const blockedRows = d.blocked.length === 0
+              ? '| — | No blockers this week | — | — |'
+              : d.blocked.map(i =>
+                  `| ${i.isPR ? 'PR' : 'Issue'} ` +
+                  `| [#${i.number} — ${i.title}](${i.url}) ` +
+                  `| ${i.blockedBy.replace('agent:', '')} agent ` +
+                  `| Resolve and remove \`status:blocked\` |`
+                ).join('\n');
+
+            // ── Merged PRs section ──────────────────────────────────────────
+            const mergedSection = d.mergedThisWeek.length === 0
+              ? '_No PRs merged this week._'
+              : d.mergedThisWeek.map(pr =>
+                  `- [#${pr.number}](${pr.url}) — ${pr.title}` +
+                  ` _(${new Date(pr.mergedAt).toLocaleDateString('en-GB', {day:'2-digit', month:'short'})})_`
+                ).join('\n');
+
+            // ── Security section ────────────────────────────────────────────
+            const securitySection = d.securityBlocked.length === 0
+              ? '_No open security blockers._'
+              : d.securityBlocked.map(i =>
+                  `- **[#${i.number}](${i.url})** — ${i.title}`
+                ).join('\n');
+
+            // ── Actions required ────────────────────────────────────────────
+            const actionsSection = d.blocked.length === 0
+              ? '- [x] No actions required — pipeline is clear'
+              : d.blocked.map(i =>
+                  `- [ ] Resolve **${i.blockedBy.replace('agent:', '')} agent** block on ` +
+                  `[${i.isPR ? 'PR' : 'Issue'} #${i.number}](${i.url}) — ${i.title}`
+                ).join('\n');
+
+            // ── Full report ─────────────────────────────────────────────────
+            const report = [
+              `## Agent Packet: Manager Weekly Status Report`,
+              ``,
+              `| Field | Value |`,
+              `|-------|-------|`,
+              `| **Report Date** | ${d.reportDate} |`,
+              `| **Period** | ${d.weekAgoDate} → ${d.reportDate} |`,
+              `| **Overall Status** | ${d.ragEmoji} ${d.rag} |`,
+              `| **Open Issues** | ${d.openIssueCount} |`,
+              `| **Open PRs** | ${d.openPRCount} |`,
+              `| **Blockers** | ${d.blocked.length} |`,
+              `| **Velocity (PRs merged this week)** | ${d.mergedThisWeek.length} |`,
+              ``,
+              `---`,
+              ``,
+              `### 📊 Pipeline Health`,
+              ``,
+              `| Phase | Open Items Awaiting Next Step |`,
+              `|-------|-------------------------------|`,
+              `| In Progress | ${d.phases['status:in-progress']} |`,
+              `| Requirement Done → awaiting Design | ${d.phases['requirement:complete']} |`,
+              `| Design Done → awaiting Coding | ${d.phases['design:complete']} |`,
+              `| Testing Done → awaiting Review | ${d.phases['testing:complete']} |`,
+              `| Review Done → awaiting Deploy | ${d.phases['review:complete']} |`,
+              `| Deployed → awaiting Monitoring close | ${d.phases['devops:complete']} |`,
+              ``,
+              `---`,
+              ``,
+              `### 🚀 Velocity — PRs Merged This Week`,
+              ``,
+              mergedSection,
+              ``,
+              `---`,
+              ``,
+              `### 🚧 Blockers`,
+              ``,
+              `| Type | Item | Blocked By | Action |`,
+              `|------|------|-----------|--------|`,
+              blockedRows,
+              ``,
+              `---`,
+              ``,
+              `### 🔒 Security Findings`,
+              ``,
+              securitySection,
+              ``,
+              `---`,
+              ``,
+              `### ✅ Actions Required`,
+              ``,
+              actionsSection,
+              ``,
+              `---`,
+              `_Generated by Manager Agent · ${new Date(d.now).toUTCString()}_`
+            ].join('\n');
+
+            // Always write to workflow summary (visible in Actions tab)
+            await core.summary.addRaw(report).write();
+
+            // Post as a GitHub Issue on schedule or when explicitly requested
+            const postAsIssue =
+              context.eventName === 'schedule' ||
+              '${{ inputs.post_as_issue }}' !== 'false';
+
+            if (postAsIssue) {
+              // Ensure agent:manager label exists
+              const managerLabel = 'agent:manager';
+              try {
+                await github.rest.issues.createLabel({
+                  owner, repo,
+                  name: managerLabel,
+                  color: '0075ca',
+                  description: 'Tropee AI Manager Agent report'
+                });
+              } catch (e) {
+                if (e.status !== 422) throw e;
+              }
+
+              // RAG label maps to existing status labels
+              const ragLabel = d.rag === 'RED'   ? 'status:blocked'
+                             : d.rag === 'AMBER' ? 'status:in-progress'
+                             :                    'status:ready';
+              const ragColor = d.rag === 'RED'   ? 'd73a4a'
+                             : d.rag === 'AMBER' ? 'fbca04'
+                             :                    '0e8a16';
+              try {
+                await github.rest.issues.createLabel({
+                  owner, repo,
+                  name: ragLabel,
+                  color: ragColor,
+                  description: 'Tropee AI orchestration label'
+                });
+              } catch (e) {
+                if (e.status !== 422) throw e;
+              }
+
+              const { data: issue } = await github.rest.issues.create({
+                owner, repo,
+                title: `Manager Status Report — Week of ${d.weekAgoDate}`,
+                body: report,
+                labels: [managerLabel, ragLabel]
+              });
+
+              core.notice(`Manager report posted: ${issue.html_url}`);
+            }
+
+      # ── Step 3: Workflow summary footer ──────────────────────────────────
+      - name: Write summary footer
+        run: |
+          {
+            echo ""
+            echo "## Manager Agent"
+            echo ""
+            echo "- **Overall Status:** ${{ steps.data.outputs.rag }}"
+            echo "- **Blockers:** ${{ steps.data.outputs.blocked_count }}"
+            echo "- **Velocity:** ${{ steps.data.outputs.merged_count }} PRs merged"
+            echo "- **Trigger:** ${{ github.event_name }}"
+            echo "- **Next run:** Next Monday at 09:00 UTC (or trigger manually from Actions tab)"
+          } >> "$GITHUB_STEP_SUMMARY"

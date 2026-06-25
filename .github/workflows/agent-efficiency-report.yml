@@ -1,0 +1,477 @@
+name: Agent Efficiency Report
+
+on:
+  schedule:
+    - cron: '0 8 * * 1'   # Every Monday at 08:00 UTC (1 hour before manager-report)
+  workflow_dispatch:
+    inputs:
+      days_back:
+        description: Days of history to analyze (default 30)
+        required: false
+        default: '30'
+        type: string
+      post_as_issue:
+        description: Post report as a GitHub Issue
+        required: false
+        default: 'true'
+        type: choice
+        options:
+          - 'true'
+          - 'false'
+
+permissions:
+  contents: read
+  issues: write
+  pull-requests: read
+
+concurrency:
+  group: agent-efficiency-report
+  cancel-in-progress: false
+
+jobs:
+  efficiency-report:
+    name: Agent Efficiency Report
+    runs-on: ubuntu-latest
+
+    steps:
+      # ── Step 1: Collect label timeline data from GitHub Events API ────────────
+      - name: Collect label timeline data
+        id: data
+        uses: actions/github-script@v7
+        with:
+          script: |
+            const { owner, repo } = context.repo;
+            const daysBack = parseInt('${{ inputs.days_back }}' || '30', 10) || 30;
+            const since    = new Date(Date.now() - daysBack * 24 * 60 * 60 * 1000);
+
+            // Phase definitions: start label marks entry, end label marks completion
+            const PHASES = [
+              { name: 'requirement', start: 'agent:requirement', end: 'requirement:complete' },
+              { name: 'design',      start: 'agent:design',      end: 'design:complete'      },
+              { name: 'testing',     start: 'agent:testing',     end: 'testing:complete'     },
+              { name: 'review',      start: 'agent:review',      end: 'review:complete'      },
+              { name: 'devops',      start: 'agent:devops',      end: 'devops:complete'      },
+            ];
+
+            const TRACKED = new Set([
+              'agent:requirement','agent:design','agent:coding','agent:testing',
+              'agent:security','agent:review','agent:devops','agent:monitoring',
+              'requirement:complete','design:complete','testing:complete',
+              'review:complete','devops:complete',
+              'status:blocked','status:ready','status:in-progress',
+            ]);
+
+            // 1. Get all issues and PRs with any agent label updated in the window
+            const allItems = await github.paginate(github.rest.issues.listForRepo, {
+              owner, repo,
+              state: 'all',
+              since: since.toISOString(),
+              per_page: 100,
+            });
+
+            const agentItems = allItems.filter(item =>
+              item.labels.some(l => l.name.startsWith('agent:'))
+            );
+
+            core.info(`Found ${agentItems.length} items with agent labels in the last ${daysBack} days`);
+
+            if (agentItems.length === 0) {
+              core.setOutput('health', 'GREEN');
+              core.setOutput('deployed', '0');
+              core.setOutput('lead_time', '—');
+              return {
+                reportDate: new Date().toISOString().split('T')[0],
+                period:     { days: daysBack, from: since.toISOString() },
+                empty:      true,
+              };
+            }
+
+            // 2. Fetch label events for each item (cap at 60 to stay within rate limits)
+            const CAP      = 60;
+            const sample   = agentItems.slice(0, CAP);
+            const timelines = [];
+
+            for (const item of sample) {
+              try {
+                const events = await github.paginate(github.rest.issues.listEvents, {
+                  owner, repo,
+                  issue_number: item.number,
+                  per_page: 100,
+                });
+
+                const labelEvents = events
+                  .filter(e => (e.event === 'labeled' || e.event === 'unlabeled') && TRACKED.has(e.label?.name))
+                  .map(e => ({ event: e.event, label: e.label.name, at: e.created_at }))
+                  .sort((a, b) => new Date(a.at) - new Date(b.at));
+
+                timelines.push({
+                  number:   item.number,
+                  title:    item.title.slice(0, 60) + (item.title.length > 60 ? '…' : ''),
+                  url:      item.html_url,
+                  openedAt: item.created_at,
+                  labelEvents,
+                });
+              } catch (err) {
+                core.warning(`Skipped #${item.number}: ${err.message}`);
+              }
+            }
+
+            core.info(`Fetched timeline for ${timelines.length} items`);
+
+            // ── Stat helpers ────────────────────────────────────────────────────
+            function avg(arr) {
+              if (!arr || arr.length === 0) return null;
+              return Math.round(arr.reduce((s, v) => s + v, 0) / arr.length * 10) / 10;
+            }
+            function median(arr) {
+              if (!arr || arr.length === 0) return null;
+              const s = [...arr].sort((a, b) => a - b);
+              return Math.round(s[Math.floor(s.length / 2)] * 10) / 10;
+            }
+            function p95(arr) {
+              if (!arr || arr.length < 5) return null;
+              const s = [...arr].sort((a, b) => a - b);
+              return Math.round(s[Math.floor(s.length * 0.95)] * 10) / 10;
+            }
+            function fmtH(h) {
+              if (h === null || h === undefined) return '—';
+              if (h < 1)  return `${Math.round(h * 60)}m`;
+              if (h < 48) return `${h}h`;
+              return `${Math.round(h / 24 * 10) / 10}d`;
+            }
+
+            // ── 3. Phase cycle times ────────────────────────────────────────────
+            const cycleTimes = {}; // phase -> [hours]
+            const rework     = {}; // phase -> count of items with rework (>1 start)
+
+            for (const item of timelines) {
+              for (const phase of PHASES) {
+                const starts = item.labelEvents.filter(e => e.event === 'labeled' && e.label === phase.start);
+                const ends   = item.labelEvents.filter(e => e.event === 'labeled' && e.label === phase.end);
+
+                if (starts.length > 0 && ends.length > 0) {
+                  const dt = (new Date(ends[0].at) - new Date(starts[0].at)) / 3600000;
+                  if (dt > 0 && dt < 30 * 24) {
+                    (cycleTimes[phase.name] = cycleTimes[phase.name] || []).push(dt);
+                  }
+                }
+
+                // Rework: phase started more than once on the same item
+                if (starts.length > 1) {
+                  rework[phase.name] = (rework[phase.name] || 0) + 1;
+                }
+              }
+            }
+
+            // ── 4. Block rates per agent ────────────────────────────────────────
+            const agentStats = {}; // agent -> { items: Set, blocked, blockDurs[] }
+
+            for (const item of timelines) {
+              // Register every agent that handled this item
+              const agentsSeen = new Set(
+                item.labelEvents
+                  .filter(e => e.event === 'labeled' && e.label.startsWith('agent:'))
+                  .map(e => e.label.replace('agent:', ''))
+              );
+              for (const agent of agentsSeen) {
+                if (!agentStats[agent]) agentStats[agent] = { items: new Set(), blocked: 0, blockDurs: [] };
+                agentStats[agent].items.add(item.number);
+              }
+
+              // Map each status:blocked event to the active agent at that moment
+              const blockLabeled   = item.labelEvents.filter(e => e.event === 'labeled'   && e.label === 'status:blocked');
+              const blockUnlabeled = item.labelEvents.filter(e => e.event === 'unlabeled' && e.label === 'status:blocked');
+
+              for (const blockEvt of blockLabeled) {
+                const blockTime = new Date(blockEvt.at);
+
+                // Most recently applied agent:X label at or before the block timestamp
+                const activeAgentEvt = item.labelEvents
+                  .filter(e => e.event === 'labeled' && e.label.startsWith('agent:') && new Date(e.at) <= blockTime)
+                  .pop();
+                const agent = activeAgentEvt ? activeAgentEvt.label.replace('agent:', '') : 'unknown';
+
+                if (!agentStats[agent]) agentStats[agent] = { items: new Set(), blocked: 0, blockDurs: [] };
+                agentStats[agent].blocked++;
+
+                // Duration only if the block was resolved within the window
+                const unblockEvt = blockUnlabeled.find(e => new Date(e.at) > blockTime);
+                if (unblockEvt) {
+                  agentStats[agent].blockDurs.push((new Date(unblockEvt.at) - blockTime) / 3600000);
+                }
+              }
+            }
+
+            // ── 5. Lead time (issue opened → devops:complete) ──────────────────
+            const leadTimes = [];
+            for (const item of timelines) {
+              const deployEvt = item.labelEvents.find(e => e.event === 'labeled' && e.label === 'devops:complete');
+              if (deployEvt) {
+                const h = (new Date(deployEvt.at) - new Date(item.openedAt)) / 3600000;
+                if (h > 0) leadTimes.push(h);
+              }
+            }
+
+            // ── 6. Throughput: items reaching devops:complete in the window ──────
+            const deployed = timelines.filter(item =>
+              item.labelEvents.some(e =>
+                e.event === 'labeled' &&
+                e.label === 'devops:complete' &&
+                new Date(e.at) >= since
+              )
+            ).length;
+
+            // ── 7. Build summary tables ─────────────────────────────────────────
+            const cycleTable = PHASES.map(p => {
+              const arr   = cycleTimes[p.name] || [];
+              const total = timelines.filter(item =>
+                item.labelEvents.some(e => e.event === 'labeled' && e.label === p.start)
+              ).length;
+              return {
+                phase:     p.name,
+                count:     arr.length,
+                avg:       avg(arr),
+                median:    median(arr),
+                p95:       p95(arr),
+                reworkPct: total > 0 ? Math.round((rework[p.name] || 0) / total * 100) : 0,
+              };
+            }).filter(r => r.count > 0);
+
+            const blockTable = Object.entries(agentStats)
+              .map(([agent, s]) => ({
+                agent,
+                total:    s.items.size,
+                blocked:  s.blocked,
+                rate:     s.items.size > 0 ? Math.round(s.blocked / s.items.size * 100) : 0,
+                avgBlockH: avg(s.blockDurs),
+              }))
+              .sort((a, b) => b.rate - a.rate);
+
+            // Bottleneck = phase with highest avg cycle time (min 3 data points)
+            const bottleneckPhase = [...cycleTable]
+              .filter(r => r.count >= 3 && r.avg !== null)
+              .sort((a, b) => (b.avg || 0) - (a.avg || 0))[0] || null;
+
+            const bottleneckAgent = [...blockTable]
+              .filter(r => r.total >= 3)
+              .sort((a, b) => b.rate - a.rate)[0] || null;
+
+            // Pipeline health: RED if any block rate >40%, AMBER if >20%, else GREEN
+            const maxBlockRate = Math.max(...blockTable.map(r => r.rate), 0);
+            const health = maxBlockRate > 40 ? 'RED' : maxBlockRate > 20 ? 'AMBER' : 'GREEN';
+
+            core.setOutput('health',    health);
+            core.setOutput('deployed',  String(deployed));
+            core.setOutput('lead_time', fmtH(avg(leadTimes)));
+
+            return {
+              reportDate:      new Date().toISOString().split('T')[0],
+              period:          { days: daysBack, from: since.toISOString() },
+              totalTracked:    timelines.length,
+              totalWithAgents: agentItems.length,
+              capped:          agentItems.length > CAP,
+              deployed,
+              leadTime:        { avg: avg(leadTimes), median: median(leadTimes), count: leadTimes.length },
+              cycleTable,
+              blockTable,
+              bottleneckPhase,
+              bottleneckAgent,
+              health,
+              healthEmoji: health === 'RED' ? '🔴' : health === 'AMBER' ? '🟡' : '🟢',
+            };
+
+      # ── Step 2: Build report markdown and publish ─────────────────────────────
+      - name: Build report and publish
+        uses: actions/github-script@v7
+        env:
+          REPORT_DATA: ${{ steps.data.outputs.result }}
+        with:
+          script: |
+            const { owner, repo } = context.repo;
+            const d = JSON.parse(process.env.REPORT_DATA);
+
+            // fmtH cannot be serialised through JSON — redefine here
+            function fmtH(h) {
+              if (h === null || h === undefined) return '—';
+              if (h < 1)  return `${Math.round(h * 60)}m`;
+              if (h < 48) return `${h}h`;
+              return `${Math.round(h / 24 * 10) / 10}d`;
+            }
+
+            if (d.empty) {
+              const msg = [
+                `## Agent Efficiency Report — ${d.reportDate}`,
+                ``,
+                `No items with agent labels were found in the last ${d.period.days} days.`,
+                `The pipeline may be idle, or agent labels have not yet been applied to any issues or PRs.`,
+                ``,
+                `_Generated by Agent Efficiency workflow · triggered by \`${context.eventName}\`_`,
+              ].join('\n');
+              await core.summary.addRaw(msg).write();
+              return;
+            }
+
+            // ── Phase cycle time rows ─────────────────────────────────────────────
+            const cycleRows = d.cycleTable.length === 0
+              ? '| — | No completed phases in window | — | — | — | — |'
+              : d.cycleTable.map(r => {
+                  const flag = (r.avg > 24) ? ' ⚠️' : (r.avg > 8) ? ' 🟡' : ' 🟢';
+                  const p95  = r.p95 !== null ? fmtH(r.p95) : '—';
+                  return `| \`${r.phase}\` | ${r.count} | ${fmtH(r.avg)}${flag} | ${fmtH(r.median)} | ${p95} | ${r.reworkPct}% |`;
+                }).join('\n');
+
+            // ── Block rate rows ───────────────────────────────────────────────────
+            const blockRows = d.blockTable.length === 0
+              ? '| — | No agent activity in window | — | — | — |'
+              : d.blockTable.map(r => {
+                  const flag = (r.rate > 40) ? ' 🔴' : (r.rate > 20) ? ' 🟡' : ' 🟢';
+                  const dur  = r.avgBlockH !== null ? fmtH(r.avgBlockH) : '—';
+                  return `| \`${r.agent}\` | ${r.total} | ${r.blocked} | ${r.rate}%${flag} | ${dur} |`;
+                }).join('\n');
+
+            // ── Bottleneck analysis ───────────────────────────────────────────────
+            const bottleneckLines = [];
+            if (d.bottleneckPhase) {
+              bottleneckLines.push(
+                `- **Slowest phase:** \`${d.bottleneckPhase.phase}\` — avg ${fmtH(d.bottleneckPhase.avg)} across ${d.bottleneckPhase.count} items. ` +
+                `Review agent prompt clarity or Definition of Ready for this phase.`
+              );
+            }
+            if (d.bottleneckAgent && d.bottleneckAgent.rate > 20) {
+              bottleneckLines.push(
+                `- **Highest block rate:** \`${d.bottleneckAgent.agent}\` agent — ${d.bottleneckAgent.rate}% of items blocked. ` +
+                `Review handoff criteria and acceptance condition completeness.`
+              );
+            }
+            if (bottleneckLines.length === 0) {
+              bottleneckLines.push('- No significant bottlenecks detected. Pipeline is flowing within healthy thresholds.');
+            }
+
+            // ── Recommendations ───────────────────────────────────────────────────
+            const recs = [];
+            for (const r of d.cycleTable) {
+              if (r.avg > 24)       recs.push(`- ⚠️ \`${r.phase}\` avg cycle time ${fmtH(r.avg)} exceeds 24h — review Definition of Ready and agent input completeness.`);
+              if (r.reworkPct > 20) recs.push(`- ♻️ \`${r.phase}\` rework rate ${r.reworkPct}% — items re-entering this phase. Investigate missing acceptance criteria.`);
+            }
+            for (const r of d.blockTable) {
+              if (r.rate > 40)      recs.push(`- 🔴 \`${r.agent}\` blocks ${r.rate}% of items — critically high. Agent output quality or completeness needs immediate review.`);
+              else if (r.rate > 20) recs.push(`- 🟡 \`${r.agent}\` blocks ${r.rate}% of items — above threshold. Monitor across next sprint.`);
+            }
+            if (recs.length === 0)  recs.push('- ✅ All agents operating within acceptable thresholds. No action required.');
+
+            // ── Full report ───────────────────────────────────────────────────────
+            const report = [
+              `## Agent Efficiency Report`,
+              ``,
+              `| Field | Value |`,
+              `|-------|-------|`,
+              `| **Report Date** | ${d.reportDate} |`,
+              `| **Analysis Window** | Last ${d.period.days} days |`,
+              `| **Items Tracked** | ${d.totalTracked}${d.capped ? ` of ${d.totalWithAgents} total (capped at 60)` : ''} |`,
+              `| **Throughput** | ${d.deployed} item${d.deployed !== 1 ? 's' : ''} reached \`devops:complete\` |`,
+              `| **Avg Lead Time** | ${fmtH(d.leadTime.avg)} (median: ${fmtH(d.leadTime.median)}, n=${d.leadTime.count}) |`,
+              `| **Pipeline Health** | ${d.healthEmoji} ${d.health} |`,
+              ``,
+              `---`,
+              ``,
+              `### ⏱ Phase Cycle Times`,
+              ``,
+              `> Cycle time = elapsed hours from phase-start label applied to phase-complete label applied.  `,
+              `> Rework % = items where the phase-start label was re-applied (agent sent the item back).`,
+              ``,
+              `| Phase | Completed | Avg | Median | p95 | Rework % |`,
+              `|-------|-----------|-----|--------|-----|----------|`,
+              cycleRows,
+              ``,
+              `> Threshold: 🟢 ≤ 8h &nbsp;·&nbsp; 🟡 ≤ 24h &nbsp;·&nbsp; ⚠️ > 24h`,
+              ``,
+              `---`,
+              ``,
+              `### 🚧 Block Rate Per Agent`,
+              ``,
+              `> Block rate = % of items that received \`status:blocked\` while that agent was active.  `,
+              `> Avg block duration = mean hours the \`status:blocked\` label was held (resolved blocks only).`,
+              ``,
+              `| Agent | Items | Blocked | Block Rate | Avg Block Duration |`,
+              `|-------|-------|---------|------------|--------------------|`,
+              blockRows,
+              ``,
+              `> Threshold: 🟢 ≤ 20% &nbsp;·&nbsp; 🟡 ≤ 40% &nbsp;·&nbsp; 🔴 > 40%`,
+              ``,
+              `---`,
+              ``,
+              `### 🔍 Bottleneck Analysis`,
+              ``,
+              bottleneckLines.join('\n'),
+              ``,
+              `---`,
+              ``,
+              `### 💡 Recommendations`,
+              ``,
+              recs.join('\n'),
+              ``,
+              `---`,
+              `_Agent Efficiency Report · Phase 1: label timeline analysis_  `,
+              `_Run triggered by \`${context.eventName}\` · ${new Date().toUTCString()}_`,
+            ].join('\n');
+
+            // Always write to workflow summary (visible in the Actions tab)
+            await core.summary.addRaw(report).write();
+
+            // Post as GitHub Issue on schedule or when explicitly requested
+            const postAsIssue =
+              context.eventName === 'schedule' ||
+              '${{ inputs.post_as_issue }}' !== 'false';
+
+            if (postAsIssue) {
+              const labelsToEnsure = [
+                { name: 'agent:manager',    color: '0075ca', description: 'Tropee AI Manager Agent report' },
+                { name: 'agent:efficiency', color: '8250df', description: 'Tropee AI Agent Efficiency report' },
+              ];
+              for (const lbl of labelsToEnsure) {
+                try {
+                  await github.rest.issues.createLabel({ owner, repo, ...lbl });
+                } catch (e) {
+                  if (e.status !== 422) throw e;
+                }
+              }
+
+              const ragLabel = d.health === 'RED'   ? 'status:blocked'
+                             : d.health === 'AMBER' ? 'status:in-progress'
+                             :                       'status:ready';
+              const ragColor = d.health === 'RED'   ? 'd73a4a'
+                             : d.health === 'AMBER' ? 'fbca04'
+                             :                       '0e8a16';
+              try {
+                await github.rest.issues.createLabel({
+                  owner, repo,
+                  name: ragLabel, color: ragColor,
+                  description: 'Tropee AI orchestration label',
+                });
+              } catch (e) {
+                if (e.status !== 422) throw e;
+              }
+
+              const { data: issue } = await github.rest.issues.create({
+                owner, repo,
+                title:  `Agent Efficiency Report — ${d.reportDate}`,
+                body:   report,
+                labels: ['agent:manager', 'agent:efficiency', ragLabel],
+              });
+
+              core.notice(`Efficiency report posted: ${issue.html_url}`);
+            }
+
+      # ── Step 3: Workflow summary footer ───────────────────────────────────────
+      - name: Write summary footer
+        run: |
+          {
+            echo ""
+            echo "## Agent Efficiency — Run Summary"
+            echo ""
+            echo "- **Pipeline Health:** ${{ steps.data.outputs.health }}"
+            echo "- **Throughput:** ${{ steps.data.outputs.deployed }} items deployed"
+            echo "- **Avg Lead Time:** ${{ steps.data.outputs.lead_time }}"
+            echo "- **Trigger:** ${{ github.event_name }}"
+            echo "- **Next run:** Next Monday at 08:00 UTC (or trigger manually from the Actions tab)"
+          } >> "$GITHUB_STEP_SUMMARY"

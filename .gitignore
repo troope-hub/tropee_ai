@@ -22,6 +22,13 @@ pnpm-debug.log*
 Thumbs.db
 .idea/
 .vscode/
+# Allow shared workspace config files to be committed
+!.vscode/mcp.json
+!.vscode/extensions.json
+
+# MCP credentials (never commit actual secrets — use env vars or a secrets manager)
+.env.mcp
+.env.mcp.local
 
 # Test artifacts
 reports/

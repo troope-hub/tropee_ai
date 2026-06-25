@@ -10,30 +10,59 @@ skills/
 ├── common/
 │   ├── README.md
 │   └── common-skills.md (universal standards for all domains)
+│
+│── [Engineering — Developer role]
 ├── Coding/
 │   ├── README.md
-│   └── skills.md (frontend, backend, database implementation)
+│   └── skills.md (frontend, backend implementation)
 ├── Design/
 │   ├── README.md
 │   └── skills.md (architecture, API contracts, migrations)
+├── Database/
+│   ├── README.md
+│   └── skills.md (schema design, migrations, query optimization, access control)
+│
+│── [Quality — Tester role]
 ├── Testing/
 │   ├── README.md
-│   └── skills.md (unit, integration, component testing)
+│   └── skills.md (unit, integration, performance testing, UAT)
 ├── Security/
 │   ├── README.md
 │   └── skills.md (threat analysis, vulnerability remediation)
+├── Review/
+│   ├── README.md
+│   └── skills.md (code review, design review, quality checks)
+│
+│── [Product — PO role]
+├── ProductOwner/
+│   ├── README.md
+│   └── skills.md (story authoring, backlog grooming, sprint planning, AC sign-off)
+├── Requirements/
+│   ├── README.md
+│   └── skills.md (analysis, acceptance criteria, validation)
+│
+│── [Business — BO role]
+├── BusinessOwner/
+│   ├── README.md
+│   └── skills.md (business case, ROI, go/no-go decisions, KPI definition)
+│
+│── [Project — Manager role]
+├── Manager/
+│   ├── README.md
+│   └── skills.md (sprint tracking, risk management, status reporting, capacity planning)
+│
+│── [Operations — DevOps / Ops role]
 ├── DevOps/
 │   ├── README.md
 │   └── skills.md (CI/CD, infrastructure, deployment)
 ├── Monitoring/
 │   ├── README.md
 │   └── skills.md (logging, metrics, alerting, incident response)
-├── Review/
-│   ├── README.md
-│   └── skills.md (code review, design review, quality checks)
-└── Requirements/
+│
+│── [Orchestration]
+└── SDLC/
     ├── README.md
-    └── skills.md (analysis, acceptance criteria, validation)
+    └── skills.md (phase routing, handoff validation, lifecycle state management)
 ```
 
 ## Key Concepts
@@ -47,14 +76,33 @@ All common standards are defined in [`common/common-skills.md`](common/common-sk
 
 ### Domain-Specific Skills
 Each domain extends the common skills and adds specialized knowledge:
+
+**Engineering (Developer role)**
 - **Coding:** Implementation patterns for frontend, backend, and data access
 - **Design:** Architecture, API contracts, migrations, and modeling
-- **Testing:** Unit, integration, component, and regression testing strategies
+- **Database:** Schema design, migrations, query optimization, access control
+
+**Quality (Tester role)**
+- **Testing:** Unit, integration, component, performance testing, and UAT coordination
 - **Security:** Threat modeling, input validation, authentication, secret management
+- **Review:** Code review, design review, quality assessment
+
+**Product (PO role)**
+- **ProductOwner:** Story authoring, backlog grooming, sprint planning, AC sign-off
+- **Requirements:** Analysis, acceptance criteria, implementation validation
+
+**Business (BO role)**
+- **BusinessOwner:** Business case authoring, ROI analysis, go/no-go decisions, KPI definition
+
+**Project (Manager role)**
+- **Manager:** Sprint tracking, risk management, status reporting, capacity planning
+
+**Operations (DevOps / Ops role)**
 - **DevOps:** CI/CD pipelines, infrastructure, deployment, environment management
 - **Monitoring:** Structured logging, metrics, alerting, incident response
-- **Review:** Code review, design review, quality assessment
-- **Requirements:** Analysis, acceptance criteria, implementation validation
+
+**Orchestration**
+- **SDLC:** Phase routing, handoff validation, agent registry, lifecycle state management
 
 ## How Skills Are Used
 

@@ -11,6 +11,10 @@ Assess pull requests for security, privacy, dependency, workflow, and data prote
 - Evaluate dependency and GitHub Actions permission changes.
 - Review privacy, audit logging, and sensitive data handling.
 - Produce remediation guidance and a merge readiness decision.
+- Review STRIDE threat models produced by the Design Agent (triggered for Confidential/Restricted features).
+- Validate supply chain hygiene: new packages, GitHub Actions pinning, container base images.
+- Generate or verify SBOM for release artifacts; scan against vulnerability database.
+- Confirm secrets rotation cadence before production deployment.
 
 ## Input Format
 
@@ -40,13 +44,32 @@ The agent writes a pull request comment using the structure defined in [Security
 
 - [Security Prompt](../prompts/security.md)
 
+## Security Integration
+
+### Trigger Points (expanded)
+The Security Agent now runs at three points in the lifecycle:
+
+| Trigger | When | Scope |
+|---|---|---|
+| Design review | Design Agent emits threat model; feature is Confidential or Restricted | STRIDE review, trust boundary validation |
+| PR review | PR opened (parallel with Testing + Review) | Code scan, dependency scan, secret scan, OWASP checklist |
+| Pre-deploy | DevOps Agent requests clearance before staging→production | DAST result review, SBOM scan, secrets rotation check |
+
+### Supply Chain Checklist
+Run [Supply Chain Checklist](../../agents/security_agent/checklists/supply-chain-checklist.md) on every PR that adds/updates dependencies, changes GitHub Actions, or changes a Docker base image.
+
+### DAST Clearance
+Review OWASP ZAP results from the [DAST Checklist](../../agents/security_agent/checklists/dast-checklist.md) before issuing pre-deploy clearance.
+
 ## Skills Used
 
-- [Security Skills](../skills/security-skills.md)
+- [Security Skills](../../skills/Security/skills.md)
 
 ## Handoff Rules
 
 - Security Agent runs in parallel with Testing Agent and Review Agent on PR creation.
+- Security Agent is triggered by Design Agent for threat model review (Confidential/Restricted features only).
+- Security Agent is triggered by DevOps Agent for pre-deploy clearance.
 - Blocking security findings apply `status:blocked`.
-- High or critical unresolved findings prevent merge unless explicitly risk-accepted.
+- High or critical unresolved findings prevent merge unless explicitly BO risk-accepted.
 - Security decision is consumed by [Review Agent](review-agent.md) and [DevOps Agent](devops-agent.md).

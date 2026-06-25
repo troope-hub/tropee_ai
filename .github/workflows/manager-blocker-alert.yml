@@ -1,0 +1,119 @@
+name: Manager Blocker Alert
+
+on:
+  issues:
+    types:
+      - labeled
+  pull_request:
+    types:
+      - labeled
+
+permissions:
+  contents: read
+  issues: write
+  pull-requests: write
+
+jobs:
+  blocker-alert:
+    name: Blocker Alert
+    runs-on: ubuntu-latest
+    if: github.event.label.name == 'status:blocked'
+
+    steps:
+      - name: Post blocker alert comment
+        uses: actions/github-script@v7
+        with:
+          script: |
+            const { owner, repo } = context.repo;
+            const isIssue = !!context.payload.issue;
+            const item    = context.payload.issue || context.payload.pull_request;
+            const itemNum = item.number;
+
+            // Find which agent raised the block
+            const agentLabel = item.labels.find(l =>
+              l.name.startsWith('agent:') && l.name !== 'agent:manager'
+            );
+            const blockedBy  = agentLabel ? agentLabel.name.replace('agent:', '') : 'unknown';
+            const phase      = blockedBy === 'unknown' ? 'pipeline' : blockedBy;
+
+            // Find the phase the item was in before being blocked
+            const phaseLabel = item.labels.find(l =>
+              ['status:in-progress', 'requirement:complete', 'design:complete',
+               'testing:complete', 'review:complete', 'devops:complete'].includes(l.name)
+            );
+            const lastPhase = phaseLabel ? phaseLabel.name : 'unknown phase';
+
+            const isCritical = ['agent:security', 'agent:devops'].includes(agentLabel?.name);
+            const severity   = isCritical ? '🔴 **CRITICAL BLOCKER**' : '🟡 **BLOCKER**';
+
+            // Required next action per blocking agent
+            const nextActionMap = {
+              'requirement': 'Review the requirement specification and provide missing information.',
+              'design':      'Review the design — API contract, database design, or security boundary needs a decision.',
+              'testing':     'Fix failing tests or provide missing test coverage before this can proceed.',
+              'security':    '⚠️ A security finding must be remediated or formally risk-accepted by the BO before merge.',
+              'review':      'Address review findings and update the pull request.',
+              'devops':      '⚠️ A deployment gate failed — check build, migration, or environment configuration.',
+              'monitoring':  'Telemetry or alerting is insufficient — add missing dashboards or alert rules.',
+              'unknown':     'Investigate the block and remove `status:blocked` when resolved.',
+            };
+            const nextAction = nextActionMap[blockedBy] || nextActionMap['unknown'];
+
+            const body = [
+              `## 🚧 Manager Alert: Blocker Detected`,
+              ``,
+              `| Field | Value |`,
+              `|-------|-------|`,
+              `| **Severity** | ${severity} |`,
+              `| **Item** | ${isIssue ? 'Issue' : 'PR'} #${itemNum} — ${item.title} |`,
+              `| **Blocked By** | ${blockedBy} agent |`,
+              `| **Last Phase** | ${lastPhase} |`,
+              `| **Detected** | ${new Date().toUTCString()} |`,
+              ``,
+              `### Required Action`,
+              ``,
+              nextAction,
+              ``,
+              `### To Unblock`,
+              ``,
+              `1. Resolve the issue described by the **${blockedBy} agent** in the comment above.`,
+              `2. Remove the \`status:blocked\` label.`,
+              `3. Add \`status:ready\` to re-trigger the next agent.`,
+              ``,
+              `---`,
+              `_Manager Agent blocker alert — auto-generated on \`status:blocked\` label applied._`
+            ].join('\n');
+
+            await github.rest.issues.createComment({
+              owner, repo,
+              issue_number: itemNum,
+              body
+            });
+
+            // Ensure agent:manager label exists
+            try {
+              await github.rest.issues.createLabel({
+                owner, repo,
+                name: 'agent:manager',
+                color: '0075ca',
+                description: 'Tropee AI Manager Agent report'
+              });
+            } catch (e) {
+              if (e.status !== 422) throw e;
+            }
+
+            await github.rest.issues.addLabels({
+              owner, repo,
+              issue_number: itemNum,
+              labels: ['agent:manager']
+            });
+
+      - name: Write workflow summary
+        run: |
+          {
+            echo "## Manager Agent — Blocker Alert"
+            echo ""
+            echo "- **Item:** #${{ github.event.issue.number || github.event.pull_request.number }}"
+            echo "- **Label applied:** \`status:blocked\`"
+            echo "- **Action:** Blocker alert comment posted to the item"
+          } >> "$GITHUB_STEP_SUMMARY"
