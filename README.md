@@ -429,3 +429,5 @@ Then invoke tools in Copilot Chat:
 | [Token Analysis](TOKEN_ANALYSIS.md) | Detailed cost scenarios (LOW / MEDIUM / HIGH risk) with before/after comparison |
 | [MCP Integration Guide](.claude/mcp-guide.md) | MCP server setup, per-agent tool mapping, required API scopes |
 | [Copilot Instructions](.github/copilot-instructions.md) | Global context loaded by GitHub Copilot agents |
+| [Contributing Guide](CONTRIBUTING.md) | How to contribute agents, prompts, workflows, and documentation |
+| [Code of Conduct](CODE_OF_CONDUCT.md) | Community standards and enforcement process |
